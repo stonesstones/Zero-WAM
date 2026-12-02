@@ -387,6 +387,7 @@ def main(usr_args):
     args["icl_video_mapping"] = icl_video_mapping
     args["icl_latent_root"] = icl_latent_root
     args["episode_offset"] = episode_offset
+    args["icl_subtasks"] = usr_args.get("icl_subtasks") or ""
 
     embodiment_type = args.get("embodiment")
     embodiment_config_path = os.path.join(CONFIGS_PATH, "_embodiment_config.yml")
@@ -541,7 +542,31 @@ def eval_policy(task_name,
     now_seed = st_seed
     clear_cache_freq = args["clear_cache_freq"]
 
+    # EVAL_SEEDS="100000,100001,...": evaluate exactly these seeds in order. A seed whose expert
+    # demo fails is skipped, not replaced by the next one. Unset: consecutive seeds from st_seed.
+    eval_seeds = [int(x) for x in os.environ.get("EVAL_SEEDS", "").split(",") if x.strip()]
+    if eval_seeds:
+        now_seed, test_num = eval_seeds[0], len(eval_seeds)
+
+    def advance(skipped):
+        nonlocal now_seed, test_num
+        if not eval_seeds:
+            now_seed += 1
+            return
+        if skipped:
+            test_num -= 1
+            print(f"[EVAL_SEEDS] skip seed {now_seed}: expert demo failed", flush=True)
+        i = eval_seeds.index(now_seed) + 1
+        now_seed = eval_seeds[i] if i < len(eval_seeds) else None
+
     args["eval_mode"] = True
+
+    schedule = None
+    if args.get("icl_subtasks"):
+        spec = importlib.util.spec_from_file_location("icl_subtasks", args["icl_subtasks"])
+        schedule_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(schedule_module)
+        schedule = schedule_module.make_schedule(task_name)
 
     while succ_seed < test_num:
         render_freq = args["render_freq"]
@@ -554,12 +579,15 @@ def eval_policy(task_name,
                 TASK_ENV.close_env()
             except UnStableError as e:
                 TASK_ENV.close_env()
-                now_seed += 1
+                advance(skipped=True)
                 args["render_freq"] = render_freq
                 continue
             except Exception as e:
+                # A CUDA error poisons the context: every later seed would fail too and be skipped.
+                if "CUDA error" in str(e):
+                    raise
                 TASK_ENV.close_env()
-                now_seed += 1
+                advance(skipped=True)
                 args["render_freq"] = render_freq
                 print(f"error occurs ! {e}")
                 traceback.print_exc()
@@ -569,7 +597,7 @@ def eval_policy(task_name,
             succ_seed += 1
             suc_test_seed_list.append(now_seed)
         else:
-            now_seed += 1
+            advance(skipped=True)
             args["render_freq"] = render_freq
             continue
 
@@ -622,24 +650,31 @@ def eval_policy(task_name,
         icl_latent_path = resolve_icl_latent_path(
             icl_video_path, args["icl_latent_root"]
         )
-        print(
-            f"[ICL] task={task_name} episode={now_id} "
-            f"video={icl_video_path} latent={icl_latent_path or 'MP4_FALLBACK'}",
-            flush=True,
-        )
-        ret = model.infer(
-            dict(
-                reset=True,
-                prompt=prompt,
-                save_visualization=save_visualization,
-                use_icl=True,
-                icl_video_path=icl_video_path,
-                icl_latent_path=icl_latent_path,
-                video_guidance_scale=video_guidance_scale,
-                icl_guidance_scale=icl_guidance_scale,
+        if schedule is not None:
+            TASK_ENV.icl_eval_seed = now_seed  # lets a schedule pick a video per seed
+            icl_video_path, icl_latent_path = schedule.reset(TASK_ENV)
+
+        def reset_model(icl_video_path, icl_latent_path):
+            print(
+                f"[ICL] task={task_name} episode={now_id} step={TASK_ENV.take_action_cnt} "
+                f"video={icl_video_path} latent={icl_latent_path or 'MP4_FALLBACK'}",
+                flush=True,
             )
-        )
-        
+            return model.infer(
+                dict(
+                    reset=True,
+                    prompt=prompt,
+                    save_visualization=save_visualization,
+                    use_icl=True,
+                    icl_video_path=icl_video_path,
+                    icl_latent_path=icl_latent_path,
+                    video_guidance_scale=video_guidance_scale,
+                    icl_guidance_scale=icl_guidance_scale,
+                )
+            )
+
+        ret = reset_model(icl_video_path, icl_latent_path)
+
         first = True
         full_obs_list = []
         gen_video_list = []
@@ -654,11 +689,14 @@ def eval_policy(task_name,
         initial_formatted_obs = format_obs(initial_obs, prompt)
         full_obs_list.append(initial_formatted_obs)
         first_obs = None
+        chunk_obs_idx, chunk_step = [], []
         while TASK_ENV.take_action_cnt<TASK_ENV.step_lim:
             if first:
                 observation = TASK_ENV.get_obs()
                 first_obs = format_obs(observation, prompt)
 
+            chunk_obs_idx.append(len(full_obs_list) - 1)  # real frame where this chunk's prediction starts
+            chunk_step.append(int(TASK_ENV.take_action_cnt))
             ret = model.infer(dict(obs=first_obs, prompt=prompt, save_visualization=save_visualization, video_guidance_scale=video_guidance_scale, action_guidance_scale=action_guidance_scale)) #(TASK_ENV, model, observation)
             action = ret['action']
             if 'video' in ret:
@@ -670,6 +708,7 @@ def eval_policy(task_name,
             action_per_frame = action.shape[2] // 4
 
             start_idx = 1 if first else 0
+            next_icl = None
             for i in range(start_idx, action.shape[1]):
                 for j in range(action.shape[2]):
                     raw_action_step = action[:, i, j].flatten() 
@@ -696,7 +735,14 @@ def eval_policy(task_name,
                     else:
                         raise NotImplementedError
                     TASK_ENV.take_action(ee_action, action_type='ee')
-                   
+
+                    if schedule is not None:
+                        # The chunk is still finished: its observations and actions go into
+                        # the KV cache below as one chunk, as without a schedule.
+                        switch_to = schedule.update(TASK_ENV, TASK_ENV.take_action_cnt)
+                        if switch_to is not None:
+                            next_icl = switch_to
+
                     if (j+1) % action_per_frame == 0:
                         obs = format_obs(TASK_ENV.get_obs(), prompt)
                         full_obs_list.append(obs)
@@ -705,11 +751,28 @@ def eval_policy(task_name,
             first = False
 
             model.infer(dict(obs = key_frame_list, compute_kv_cache=True, imagine=False, save_visualization=save_visualization, state=action))
+
+            if next_icl is not None and not TASK_ENV.eval_success:
+                # Sub-task done: condition on the next segment from here on. The server keeps the
+                # observed history and recomputes its KV cache under the new ICL video.
+                print(
+                    f"[ICL] switch episode={now_id} step={TASK_ENV.take_action_cnt} "
+                    f"video={next_icl[0]} latent={next_icl[1]}",
+                    flush=True,
+                )
+                model.infer(dict(switch_icl=True, icl_video_path=next_icl[0], icl_latent_path=next_icl[1]))
   
             if TASK_ENV.eval_success:
                 succ = True
                 break
       
+
+        if os.environ.get("SAVE_IMAGINED") == "1":
+            # The server keeps the predicted latents of every chunk; it saves them under its IMAGINED_DIR.
+            tag = os.environ.get("IMAGINED_TAG", "run")
+            r = model.infer(dict(dump_imagined=f"{tag}_seed{now_seed}_{succ}", chunk_obs_idx=chunk_obs_idx,
+                                 chunk_step=chunk_step))
+            print(f"[imagined] {r.get('path')}", flush=True)
 
         vis_dir = Path(args['save_root']) / f'stseed-{st_seed}' / 'visualization' / task_name
         vis_dir.mkdir(parents=True, exist_ok=True)
@@ -724,6 +787,14 @@ def eval_policy(task_name,
         )
         if TASK_ENV.eval_video_path is not None:
             TASK_ENV._del_eval_video_ffmpeg()
+
+        if schedule is not None:
+            subtask_log = Path(args['save_root']) / f'stseed-{st_seed}' / 'metrics' / task_name / 'subtasks.jsonl'
+            subtask_log.parent.mkdir(parents=True, exist_ok=True)
+            with open(subtask_log, "a") as f:
+                f.write(json.dumps({"episode": now_id, "seed": now_seed, "succ": succ,
+                                    "steps": TASK_ENV.take_action_cnt, **schedule.summary()}) + "\n")
+            print(f"[ICL] subtasks: {schedule.summary()}", flush=True)
 
         if succ:
             TASK_ENV.suc += 1
@@ -752,7 +823,7 @@ def eval_policy(task_name,
             f"\033[93m{task_name}\033[0m | \033[94m{args['policy_name']}\033[0m | \033[92m{args['task_config']}\033[0m | \033[91m{args['ckpt_setting']}\033[0m\n"
             f"Success rate: \033[96m{TASK_ENV.suc}/{TASK_ENV.test_num}\033[0m => \033[95m{round(TASK_ENV.suc/TASK_ENV.test_num*100, 1)}%\033[0m, current seed: \033[90m{now_seed}\033[0m\n"
         )
-        now_seed += 1
+        advance(skipped=False)
 
     return now_seed, TASK_ENV.suc
 
@@ -773,6 +844,9 @@ def parse_args_and_config():
     )
     parser.add_argument("--icl_latent_root", type=str, required=True)
     parser.add_argument("--icl_seed", type=int, default=None)
+    # Module with make_schedule(task_name) that switches the ICL video by sub-task during an
+    # episode (e.g. experiments/002_subtask_icl/icl_schedule.py). Empty: one fixed video per episode.
+    parser.add_argument("--icl_subtasks", type=str, default="")
     parser.add_argument("--start_seed", type=int, default=None)
     parser.add_argument("--episode_offset", type=int, default=0)
     parser.add_argument("--test_num", type=int, default=100)

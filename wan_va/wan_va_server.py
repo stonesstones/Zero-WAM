@@ -1,8 +1,10 @@
 # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
 import argparse
+import hashlib
 import os
 import time
 from functools import partial
+from pathlib import Path
 from PIL import Image
 from diffusers.video_processor import VideoProcessor
 from diffusers.utils import export_to_video
@@ -73,10 +75,15 @@ class VA_Server:
         self.tokenizer = load_tokenizer(
             resolve_model_component(model_root, 'tokenizer'), )
 
+        # TEXT_ENCODER_DEVICE=cpu keeps T5 (~11 GB) off the GPU: it only encodes the prompt at each
+        # reset, so it runs on the CPU in fp32 (no bf16 units there) and results are cached on disk
+        # under TEXT_EMB_CACHE_DIR, keyed by the prompt.
+        self.text_encoder_on_cpu = os.environ.get("TEXT_ENCODER_DEVICE", "") == "cpu"
+        self.text_emb_cache_dir = os.environ.get("TEXT_EMB_CACHE_DIR", "")
         self.text_encoder = load_text_encoder(
             resolve_model_component(model_root, 'text_encoder'),
-            torch_dtype=self.dtype,
-            torch_device='cpu' if self.enable_offload else self.device,
+            torch_dtype=torch.float32 if self.text_encoder_on_cpu else self.dtype,
+            torch_device='cpu' if (self.enable_offload or self.text_encoder_on_cpu) else self.device,
         )
 
         empty_text_emb_path = getattr(job_config, "empty_text_emb_path", "")
@@ -132,23 +139,45 @@ class VA_Server:
         prompt = [prompt_clean(u) for u in prompt]
         batch_size = len(prompt)
 
-        text_inputs = self.tokenizer(
-            prompt,
-            padding="max_length",
-            max_length=max_sequence_length,
-            truncation=True,
-            add_special_tokens=True,
-            return_attention_mask=True,
-            return_tensors="pt",
-        )
-        text_input_ids, mask = text_inputs.input_ids, text_inputs.attention_mask
-        seq_lens = mask.gt(0).sum(dim=1).long()
+        cache_path = None
+        if self.text_emb_cache_dir and batch_size == 1:
+            key = hashlib.sha1(f"{max_sequence_length}\n{prompt[0]}".encode()).hexdigest()
+            cache_path = os.path.join(self.text_emb_cache_dir, f"{key}.pt")
+            if os.path.exists(cache_path):
+                prompt_embeds = [torch.load(cache_path, map_location="cpu").to(dtype=dtype, device=device)]
+                cache_path = None  # hit: nothing to write
+            else:
+                prompt_embeds = None
+        else:
+            prompt_embeds = None
 
-        text_encoder_device = next(self.text_encoder.parameters()).device
-        prompt_embeds = self.text_encoder(text_input_ids.to(text_encoder_device),
-                                          mask.to(text_encoder_device)).last_hidden_state
-        prompt_embeds = prompt_embeds.to(dtype=dtype, device=device)
-        prompt_embeds = [u[:v] for u, v in zip(prompt_embeds, seq_lens)]
+        if prompt_embeds is None:
+            t0 = time.time()
+            text_inputs = self.tokenizer(
+                prompt,
+                # On the CPU skip the padding up to 512 tokens: padded positions are masked out and
+                # trimmed below, so only the real tokens need encoding.
+                padding="longest" if self.text_encoder_on_cpu else "max_length",
+                max_length=max_sequence_length,
+                truncation=True,
+                add_special_tokens=True,
+                return_attention_mask=True,
+                return_tensors="pt",
+            )
+            text_input_ids, mask = text_inputs.input_ids, text_inputs.attention_mask
+            seq_lens = mask.gt(0).sum(dim=1).long()
+
+            text_encoder_device = next(self.text_encoder.parameters()).device
+            with torch.no_grad():
+                prompt_embeds = self.text_encoder(text_input_ids.to(text_encoder_device),
+                                                  mask.to(text_encoder_device)).last_hidden_state
+            prompt_embeds = prompt_embeds.to(dtype=dtype, device=device)
+            prompt_embeds = [u[:v] for u, v in zip(prompt_embeds, seq_lens)]
+            logger.info(f"[T5] encoded {batch_size} prompt(s) on {text_encoder_device} in {time.time() - t0:.1f}s")
+            if cache_path is not None:
+                os.makedirs(self.text_emb_cache_dir, exist_ok=True)
+                torch.save(prompt_embeds[0].cpu(), cache_path + f".tmp{os.getpid()}")
+                os.replace(cache_path + f".tmp{os.getpid()}", cache_path)
         prompt_embeds = torch.stack([
             torch.cat(
                 [u, u.new_zeros(max_sequence_length - u.size(0), u.size(1))])
@@ -495,7 +524,18 @@ class VA_Server:
             return latent.view(f, h, w, -1).permute(3, 0, 1, 2).unsqueeze(0)
         raise ValueError(f"Unsupported ICL latent shape: {latent.shape}")
 
+    @staticmethod
+    def _map_icl_path(path):
+        """ICL_PATH_MAP="/client/prefix=/server/prefix;...": read the client's ICL files from another
+        mount, for a server on a different machine than its RoboTwin client. Unset: path unchanged."""
+        for pair in filter(None, os.environ.get("ICL_PATH_MAP", "").split(";")):
+            src, dst = pair.split("=", 1)
+            if path and path.startswith(src):
+                return dst + path[len(src):]
+        return path
+
     def _load_or_encode_icl(self, video_path, latent_path):
+        video_path, latent_path = self._map_icl_path(video_path), self._map_icl_path(latent_path)
         if latent_path and os.path.exists(latent_path):
             item = torch.load(latent_path, map_location="cpu")
             if not isinstance(item, dict) or "latent" not in item:
@@ -593,6 +633,12 @@ class VA_Server:
         self.init_latent = None
         self.last_predicted_latents = None
         self.last_predicted_actions = None
+        # Predicted video latents of every chunk this episode, saved on a dump_imagined request.
+        self.imagined_latents = []
+        # (observation latent, action) cached per chunk, replayed by _switch_icl.
+        self.icl_history = []
+        self.icl_paths = (icl_video_path, icl_latent_path)
+        self.icl_switch_checked = False
         self.transformer.clear_cache(self.cache_name)
         self.streaming_vae.clear_cache()
         if self.streaming_vae_half is not None:
@@ -843,6 +889,8 @@ class VA_Server:
             cached_actions[:, :, 0] = 0
         self.last_predicted_latents = latents
         self.last_predicted_actions = cached_actions
+        if getattr(self, "imagined_latents", None) is not None:
+            self.imagined_latents.append(latents.detach().to("cpu", torch.bfloat16))
         logger.info(f"[ICL] cache after infer: {self.transformer.cache_counts()}")
         return self.postprocess_action(actions)
 
@@ -881,8 +929,70 @@ class VA_Server:
             mode="forward_action_only",
             clean_window_cache=True,
         )
+        self.icl_history.append((latent_input, action_input))
         self.chunk_idx += 1
         logger.info(f"[ICL] cache after observation: {self.transformer.cache_counts()}")
+
+    def _switch_icl(self, icl_video_path, icl_latent_path):
+        """Swap the ICL demonstration mid-episode, keeping the observed history.
+
+        The history KV was computed attending to the old ICL tokens, so the whole cache is
+        rebuilt: new ICL context, then every past chunk's observation and action replayed in
+        order exactly as _compute_icl_kv_cache cached them (same frame ids and window pruning).
+        """
+        if not self.use_icl:
+            raise RuntimeError("switch_icl requires an ICL episode")
+        # ICL_SWITCH_SELFCHECK=1: on the first switch of an episode, first rebuild the cache with
+        # the current ICL and log how far it is from the incrementally built one (should be ~0).
+        if os.environ.get("ICL_SWITCH_SELFCHECK", "") == "1" and not self.icl_switch_checked:
+            self.icl_switch_checked = True
+            before = self._icl_cache_snapshot()
+            self._rebuild_icl_cache(*self.icl_paths)
+            after = self._icl_cache_snapshot()
+            diffs = {k: (before[k].float() - after[k].float()).abs().max().item()
+                     if before[k].shape == after[k].shape else f"shape {tuple(before[k].shape)} != {tuple(after[k].shape)}"
+                     for k in before}
+            logger.info(f"[ICL] switch self-check (same ICL, max abs diff): {diffs}")
+        t0 = time.time()
+        self._rebuild_icl_cache(icl_video_path, icl_latent_path)
+        self.icl_paths = (icl_video_path, icl_latent_path)
+        logger.info(
+            f"[ICL] switched to {icl_latent_path or icl_video_path}, replayed "
+            f"{len(self.icl_history)} chunks in {time.time() - t0:.1f}s: "
+            f"{self.transformer.cache_counts()}"
+        )
+
+    def _icl_cache_snapshot(self):
+        """Metadata plus k/v of the first, middle and last blocks (all blocks would be GBs)."""
+        blocks = self.transformer.blocks
+        snap = {name: getattr(self.transformer, name).clone()
+                for name in ("type_ids_cache", "seq_ids_cache", "frame_ids_cache", "cache_type_ids_cache")}
+        for i in sorted({0, len(blocks) // 2, len(blocks) - 1}):
+            cache = blocks[i].attn1.attn_caches[self.cache_name]
+            snap[f"block{i}.k"] = cache["k"].clone()
+            snap[f"block{i}.v"] = cache["v"].clone()
+        return snap
+
+    def _rebuild_icl_cache(self, icl_video_path, icl_latent_path):
+        self.transformer.clear_cache(self.cache_name)
+        self._cache_icl_context(icl_video_path, icl_latent_path)
+        chunk_idx = self.chunk_idx
+        for i, (latent_input, action_input) in enumerate(self.icl_history):
+            self.chunk_idx = i
+            self.transformer(
+                self._prepare_icl_stream(latent_input, 0, "video", OBSERVATION_CACHE_TYPE),
+                update_cache=1,
+                cache_name=self.cache_name,
+                mode="forward_latent_only",
+            )
+            self.transformer(
+                self._prepare_icl_stream(action_input, 0, "action", OBSERVATION_CACHE_TYPE),
+                update_cache=1,
+                cache_name=self.cache_name,
+                mode="forward_action_only",
+                clean_window_cache=True,
+            )
+        self.chunk_idx = chunk_idx
 
     def _reset(
         self,
@@ -1158,6 +1268,21 @@ class VA_Server:
             if compute_kv_cache:
                 self._compute_icl_kv_cache(obs)
                 return dict()
+            if obs.get("dump_imagined"):
+                # Save the episode's predicted latents (decoded to video offline) under IMAGINED_DIR.
+                out = Path(os.environ.get("IMAGINED_DIR", self.save_root)) / f"{obs['dump_imagined']}.pth"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                torch.save({"latents": getattr(self, "imagined_latents", []),
+                            "chunk_obs_idx": obs.get("chunk_obs_idx"),
+                            "chunk_step": obs.get("chunk_step"),
+                            "latent_height": self.latent_height, "latent_width": self.latent_width}, out)
+                logger.info(f"[imagined] saved {len(getattr(self, 'imagined_latents', []))} chunks to {out}")
+                return dict(path=str(out))
+            if obs.get("switch_icl", False):
+                self._switch_icl(
+                    obs.get("icl_video_path", ""), obs.get("icl_latent_path", "")
+                )
+                return dict()
             return dict(action=self._infer_icl(obs))
 
         if reset:
@@ -1238,6 +1363,12 @@ def run(args):
     config.rank = rank
     config.local_rank = local_rank
     config.world_size = world_size
+    # CUDA_MEM_CAP_GB: on shared GPUs, fail ourselves instead of starving other users' processes.
+    cap_gb = float(os.environ.get("CUDA_MEM_CAP_GB", "0") or 0)
+    if cap_gb > 0:
+        total = torch.cuda.get_device_properties(local_rank).total_memory
+        torch.cuda.set_per_process_memory_fraction(min(1.0, cap_gb * 2**30 / total), local_rank)
+        logger.info(f"CUDA memory cap: {cap_gb} GiB")
     model = VA_Server(config)
     if config.infer_mode == 'i2va':
         logger.info("******************************USE I2VA mode******************************")

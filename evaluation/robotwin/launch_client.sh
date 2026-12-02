@@ -33,6 +33,9 @@ python -m evaluation.robotwin.eval_policy_client_openpi \
     --icl_latent_root "${ICL_LATENT_ROOT}" \
     --icl_seed "${ICL_SEED:-${seed}}" \
     --test_num "${TEST_NUM}" \
+    ${START_SEED:+--start_seed "${START_SEED}"} \
+    ${ICL_SUBTASKS:+--icl_subtasks "${ICL_SUBTASKS}"} \
+    --episode_offset "${EPISODE_OFFSET:-0}" \
     --overrides \
     --task_name "${task_name}" \
     --task_config demo_clean \
