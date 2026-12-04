@@ -557,7 +557,14 @@ class VA_Server:
             device=next(self.vae.parameters()).device, dtype=self.dtype
         )
         video = video / 255.0 * 2.0 - 1.0
-        enc_out = self.streaming_vae.encode_chunk(video)
+        # The streaming VAE takes the first frame alone, then 4 frames at a time (as the observations are encoded);
+        # the whole video in one call breaks its temporal downsampling. Frames after the last full chunk of 4 are dropped.
+        frames = video.shape[2]
+        enc_out = torch.cat(
+            [self.streaming_vae.encode_chunk(video[:, :, :1])]
+            + [self.streaming_vae.encode_chunk(video[:, :, s:s + 4]) for s in range(1, frames - 3, 4)],
+            dim=2,
+        )
         mu, _ = torch.chunk(enc_out, 2, dim=1)
         mean = torch.tensor(self.vae.config.latents_mean, device=mu.device)
         std = torch.tensor(self.vae.config.latents_std, device=mu.device)
