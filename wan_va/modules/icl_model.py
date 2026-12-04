@@ -34,6 +34,10 @@ ICL_CACHE_TYPE = 2
 PREDICTION_CACHE_TYPE = 1
 OBSERVATION_CACHE_TYPE = 0
 
+# flex_attention is compiled once per kind of call (video / action, with and without CFG, cache or no cache, batch
+# of one or more ...). Past torch's default limit of 8 the further kinds run uncompiled, about 3 times slower (seen
+# on the action forward as soon as the batch was 2).
+torch._dynamo.config.recompile_limit = 64
 _compiled_flex_attention = torch.compile(flex_attention, dynamic=True)
 _compiled_create_block_mask = torch.compile(create_block_mask)
 
@@ -311,6 +315,12 @@ class WanICLAttention(nn.Module):
             return
         cache["k"] = cache["k"][:, keep]
         cache["v"] = cache["v"][:, keep]
+
+    def keep_batch(self, cache_name: str, rows) -> None:
+        cache = self.attn_caches.get(cache_name)
+        if cache is not None:
+            cache["k"] = cache["k"][rows]
+            cache["v"] = cache["v"][rows]
 
     def _project(
         self,
@@ -734,6 +744,11 @@ class WanICLTransformer3DModel(ModelMixin, ConfigMixin):
         if hasattr(self, "blocks"):
             for block in self.blocks:
                 block.attn1.clear_cache(cache_name)
+
+    def keep_batch(self, rows, cache_name: str = "pos") -> None:
+        """Keep only these rows of the batch (episodes that go on) in every block's KV cache."""
+        for block in self.blocks:
+            block.attn1.keep_batch(cache_name, rows)
 
     def _prune_cache(self, keep: torch.Tensor, cache_name: str = "pos") -> None:
         if self.type_ids_cache is None:
@@ -1213,9 +1228,8 @@ class WanICLTransformer3DModel(ModelMixin, ConfigMixin):
         grid_key = "latent_grid_id" if mode == "video" else "action_grid_id"
         stream = input_dict[stream_key]
         hidden_states, temb, timestep_proj = self._embed_stream(stream, mode)
-        if hidden_states.shape[0] != 1:
-            raise ValueError("ICL inference expects a single sequence")
-
+        # A batch is episodes that advance together: same token layout, ids and masks; only the values (and so
+        # the KV cache) differ per row.
         grid_id = input_dict.get(grid_key, stream.get("grid_id"))
         if grid_id is None:
             raise KeyError(f"Missing {grid_key}")
@@ -1254,7 +1268,7 @@ class WanICLTransformer3DModel(ModelMixin, ConfigMixin):
                 )
 
         padded_length = 128 - token_count % 128
-        hs_pad = hidden_states.new_zeros(1, padded_length, self.inner_dim)
+        hs_pad = hidden_states.new_zeros(hidden_states.shape[0], padded_length, self.inner_dim)
         rotary_emb = F.pad(rotary_emb, (0, 0, 0, 0, 0, padded_length))
         query_type = F.pad(query_type, (0, padded_length), value=-1)
         query_seq = F.pad(query_seq, (0, padded_length), value=-1)
@@ -1339,7 +1353,7 @@ class WanICLTransformer3DModel(ModelMixin, ConfigMixin):
             output = self.proj_out(output_states)
             output = rearrange(
                 output,
-                "1 l (n c) -> 1 (l n) c",
+                "b l (n c) -> b (l n) c",
                 n=math.prod(self.patch_size),
             )
         else:

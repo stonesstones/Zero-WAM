@@ -581,7 +581,8 @@ class VA_Server:
                 f"ICL latent has {latent.shape[1]} channels; expected {expected_channels}"
             )
         text_emb = self.prompt_embeds if text_emb is None else text_emb.to(self.device)
-        latent = latent.to(device=self.device, dtype=self.dtype)
+        text_emb = text_emb[:1].expand(self.batch, -1, -1)  # one demo, shown to every episode of the batch
+        latent = latent.to(device=self.device, dtype=self.dtype).expand(self.batch, -1, -1, -1, -1)
         patch_size = self.transformer.patch_size
         grid_id = get_mesh_id(
             latent.shape[-3] // patch_size[0],
@@ -633,15 +634,22 @@ class VA_Server:
         icl_latent_path,
         video_guidance_scale,
         icl_guidance_scale,
+        batch_size=1,
     ):
         if not prompt:
             raise ValueError("Robotwin ICL inference requires a prompt")
+        # A batch is `batch_size` episodes of one task that advance together (same ICL demo, same chunk index).
+        # Every per-episode tensor has the episode as its first axis; self.episodes says which episode each row
+        # is, since finished episodes are taken out (_keep_episodes).
+        self.batch = int(batch_size)
+        self.episodes = list(range(self.batch))
         self.chunk_idx = 0
         self.init_latent = None
         self.last_predicted_latents = None
         self.last_predicted_actions = None
         # Predicted video latents of every chunk this episode, saved on a dump_imagined request.
         self.imagined_latents = []
+        self.imagined_episodes = []  # which episodes the rows of each chunk's latents are
         # (observation latent, action) cached per chunk, replayed by _switch_icl.
         self.icl_history = []
         self.icl_paths = (icl_video_path, icl_latent_path)
@@ -650,6 +658,8 @@ class VA_Server:
         self.streaming_vae.clear_cache()
         if self.streaming_vae_half is not None:
             self.streaming_vae_half.clear_cache()
+        # The streaming VAE remembers the previous frames: one memory per episode (_encode_episodes).
+        self.vae_caches = [list(self.streaming_vae.feat_cache) for _ in range(self.batch)]
 
         self.action_per_frame = self.job_config.action_per_frame
         self.height, self.width = self.job_config.height, self.job_config.width
@@ -729,7 +739,7 @@ class VA_Server:
                 else self.negative_prompt_embeds
             )
             input_dict["text_emb"] = torch.cat(
-                [self.target_prompt_embeds, second_text], dim=1
+                [self._per_episode(self.target_prompt_embeds), self._per_episode(second_text)], dim=1
             ).to(self.dtype)
             text_tokens = self.target_prompt_embeds.shape[1]
             input_dict["encoder_seq_ids"] = torch.cat(
@@ -742,7 +752,7 @@ class VA_Server:
             input_dict["current_seq_ids"] = torch.zeros(
                 base_tokens, device=self.device, dtype=torch.int
             )
-            input_dict["text_emb"] = self.target_prompt_embeds.to(self.dtype)
+            input_dict["text_emb"] = self._per_episode(self.target_prompt_embeds).to(self.dtype)
             input_dict["encoder_seq_ids"] = torch.zeros(
                 self.target_prompt_embeds.shape[1],
                 device=self.device,
@@ -787,11 +797,42 @@ class VA_Server:
         self._pack_icl_cfg(input_dict, mode, cache_type)
         return input_dict
 
+    def _per_episode(self, text_emb):
+        """A text embedding with one row per episode: the same text for all (1 row) is repeated."""
+        return text_emb.expand(self.batch, -1, -1)
+
+    def _encode_episodes(self, encode, observations):
+        """Encode each episode's frames with that episode's streaming-VAE memory; latents stacked on the batch axis."""
+        latents = []
+        for row, frames in enumerate(observations):
+            self.streaming_vae.feat_cache = self.vae_caches[row]
+            latents.append(encode({"obs": frames}))
+            self.vae_caches[row] = self.streaming_vae.feat_cache
+        return torch.cat(latents)
+
+    def _keep_episodes(self, rows):
+        """Take finished episodes out of the batch: keep these rows of everything that is per episode."""
+        rows = list(rows)
+        self.transformer.keep_batch(rows, self.cache_name)
+        self.init_latent = self.init_latent[rows]
+        self.last_predicted_latents = self.last_predicted_latents[rows]
+        self.last_predicted_actions = self.last_predicted_actions[rows]
+        self.icl_history = [(latent[rows], action[rows]) for latent, action in self.icl_history]
+        self.vae_caches = [self.vae_caches[row] for row in rows]
+        self.episodes = [self.episodes[row] for row in rows]
+        if self.prompt_embeds.shape[0] > 1:
+            self.prompt_embeds = self.prompt_embeds[rows]
+        if self.target_prompt_embeds.shape[0] > 1:
+            self.target_prompt_embeds = self.target_prompt_embeds[rows]
+        self.batch = len(rows)
+        logger.info(f"[ICL] episodes left in the batch: {self.episodes}")
+
     def _infer_icl(self, obs):
+        """obs["obs"]: the first observation of every episode in the batch. Returns one action array per episode."""
         if self.chunk_idx == 0:
-            self.init_latent = self._encode_initial_obs(obs)
+            self.init_latent = self._encode_episodes(self._encode_initial_obs, obs["obs"])
         latents = torch.randn(
-            1,
+            self.batch,
             48,
             self.job_config.frame_chunk_size,
             self.latent_height,
@@ -800,7 +841,7 @@ class VA_Server:
             dtype=self.dtype,
         )
         actions = torch.randn(
-            1,
+            self.batch,
             self.job_config.action_dim,
             self.job_config.frame_chunk_size,
             self.action_per_frame,
@@ -863,6 +904,7 @@ class VA_Server:
                     self.job_config.frame_chunk_size,
                     self.latent_height,
                     self.latent_width,
+                    batch_size=self.batch,
                 )
                 latents = self.scheduler.step(
                     noise, timestep, latents, return_dict=False
@@ -884,7 +926,7 @@ class VA_Server:
             )
             action_noise = rearrange(
                 action_noise,
-                "1 (f n) c -> 1 c f n 1",
+                "b (f n) c -> b c f n 1",
                 f=self.job_config.frame_chunk_size,
             )
             actions = self.action_scheduler.step(
@@ -898,8 +940,9 @@ class VA_Server:
         self.last_predicted_actions = cached_actions
         if getattr(self, "imagined_latents", None) is not None:
             self.imagined_latents.append(latents.detach().to("cpu", torch.bfloat16))
+            self.imagined_episodes.append(list(self.episodes))
         logger.info(f"[ICL] cache after infer: {self.transformer.cache_counts()}")
-        return self.postprocess_action(actions)
+        return np.stack([self.postprocess_action(action[None]) for action in actions])
 
     def _compute_icl_kv_cache(self, obs):
         # Remove the generated video chunk before replacing it with encoded
@@ -908,7 +951,7 @@ class VA_Server:
         self.transformer.clear_prediction_cache(
             -1, self.cache_name
         )
-        latent_input = self._encode_obs(obs)
+        latent_input = self._encode_episodes(self._encode_obs, obs["obs"])  # obs["obs"]: key frames per episode
         if self.chunk_idx == 0:
             latent_input = torch.cat([self.init_latent, latent_input], dim=2)
         if self.last_predicted_actions is None:
@@ -1009,6 +1052,7 @@ class VA_Server:
         icl_latent_path="",
         video_guidance_scale=None,
         icl_guidance_scale=None,
+        batch_size=1,
     ):
         if self.use_icl_model:
             return self._reset_icl(
@@ -1022,6 +1066,7 @@ class VA_Server:
                 self.job_config.icl_guidance_scale
                 if icl_guidance_scale is None
                 else icl_guidance_scale,
+                batch_size,
             )
         logger.info('Reset.')
         self.use_cfg = (self.job_config.guidance_scale > 1) or (self.job_config.action_guidance_scale > 1)
@@ -1270,27 +1315,52 @@ class VA_Server:
                     icl_guidance_scale=obs.get(
                         "icl_guidance_scale", self.job_config.icl_guidance_scale
                     ),
+                    batch_size=obs.get("batch_size", 1),
                 )
+                # Without "batch_size" a client talks about one episode, as before: its observations and the
+                # returned action have no episode axis. With it, every message carries one entry per episode
+                # still in the batch ("prompt": one instruction per episode, or one for all).
+                self.batched_messages = "batch_size" in obs
+                return dict()
+            if not self.batched_messages and "obs" in obs:
+                obs = {**obs, "obs": [obs["obs"]]}
+            if "keep_episodes" in obs:  # rows of the batch that go on; the others ended
+                self._keep_episodes(obs["keep_episodes"])
                 return dict()
             if compute_kv_cache:
                 self._compute_icl_kv_cache(obs)
                 return dict()
             if obs.get("dump_imagined"):
-                # Save the episode's predicted latents (decoded to video offline) under IMAGINED_DIR.
-                out = Path(os.environ.get("IMAGINED_DIR", self.save_root)) / f"{obs['dump_imagined']}.pth"
-                out.parent.mkdir(parents=True, exist_ok=True)
-                torch.save({"latents": getattr(self, "imagined_latents", []),
-                            "chunk_obs_idx": obs.get("chunk_obs_idx"),
-                            "chunk_step": obs.get("chunk_step"),
-                            "latent_height": self.latent_height, "latent_width": self.latent_width}, out)
-                logger.info(f"[imagined] saved {len(getattr(self, 'imagined_latents', []))} chunks to {out}")
-                return dict(path=str(out))
+                # Save each episode's predicted latents (decoded to video offline) under IMAGINED_DIR.
+                # One path (and chunk_obs_idx, chunk_step) per episode of the batch; None = do not save.
+                names, extra = obs["dump_imagined"], {k: obs.get(k) for k in ("chunk_obs_idx", "chunk_step")}
+                if not self.batched_messages:
+                    names, extra = [names], {k: [v] for k, v in extra.items()}
+                paths = []
+                for episode, name in enumerate(names):
+                    if name is None:
+                        paths.append(None)
+                        continue
+                    latents = [
+                        chunk[rows.index(episode)][None]
+                        for chunk, rows in zip(self.imagined_latents, self.imagined_episodes)
+                        if episode in rows
+                    ]
+                    out = Path(os.environ.get("IMAGINED_DIR", self.save_root)) / f"{name}.pth"
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    torch.save({"latents": latents,
+                                **{k: v[episode] if v is not None else None for k, v in extra.items()},
+                                "latent_height": self.latent_height, "latent_width": self.latent_width}, out)
+                    logger.info(f"[imagined] saved {len(latents)} chunks to {out}")
+                    paths.append(str(out))
+                return dict(path=paths if self.batched_messages else paths[0])
             if obs.get("switch_icl", False):
                 self._switch_icl(
                     obs.get("icl_video_path", ""), obs.get("icl_latent_path", "")
                 )
                 return dict()
-            return dict(action=self._infer_icl(obs))
+            actions = self._infer_icl(obs)
+            return dict(action=actions if self.batched_messages else actions[0])
 
         if reset:
             logger.info(f"******************* Reset server ******************")
