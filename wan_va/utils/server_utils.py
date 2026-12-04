@@ -66,6 +66,9 @@ def worker_loop(model, local_rank):
 
 def run_async_server_mode(model, local_rank, host, port):
     logger.info("Running in ASYNC SERVER mode")
+    if not dist.is_initialized():  # one process (see run() in wan_va_server.py)
+        WebsocketPolicyServer(model, host=host, port=port).serve_forever()
+        return
     if local_rank == 0:
         dist_model = DistributedModelWrapper(model, local_rank=local_rank)
         model_server = WebsocketPolicyServer(dist_model, host=host, port=port)

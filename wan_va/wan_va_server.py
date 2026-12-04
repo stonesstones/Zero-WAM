@@ -1436,7 +1436,10 @@ def run(args):
     rank = int(os.getenv("RANK", 0))
     local_rank = int(os.environ.get('LOCAL_RANK', 0))
     world_size = int(os.environ.get("WORLD_SIZE", 1))
-    init_distributed(world_size, local_rank, rank)
+    # One process: no process group. With one, the transformer is wrapped by FSDP, which gathers and frees every
+    # block's weights at each forward: about 1.5 times slower inference for nothing on a single GPU.
+    if world_size > 1:
+        init_distributed(world_size, local_rank, rank)
     config.rank = rank
     config.local_rank = local_rank
     config.world_size = world_size
